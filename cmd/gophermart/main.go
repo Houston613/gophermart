@@ -46,7 +46,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go w.Start(ctx)
+	go func() {
+		if err := w.Start(ctx); err != nil && err != context.Canceled {
+			log.Printf("worker failed: %v", err)
+		}
+	}()
 
 	e := echo.New()
 	e.Use(echoMiddleware.RequestLogger())

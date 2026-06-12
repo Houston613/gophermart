@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 type Worker struct {
@@ -21,31 +23,36 @@ func NewWorker(repo repository.Repository, accrualClient *accrual.Client) *Worke
 		accrualClient: accrualClient,
 	}
 }
-//запускаем асинхронно
-//причина такой обработки в том, что мы ходим во внешнюю систему, которая может быть недоступна или ограничивать количество запросов, поэтому мы не хотим блокировать основной поток обработки HTTP запросов
-//также она может крайне долго отвечать, и мы не хотим держать HTTP соединение открытым в ожидании ответа от внешней системы
-func (w *Worker) Start(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			w.processOrders(ctx)
+// Start запускает асинхронную обработку заказов.
+// Использует errgroup для управления жизненным циклом и graceful shutdown.
+func (w *Worker) Start(ctx context.Context) error {
+	g, ctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+				w.processOrders(ctx)
+			}
 		}
-	}
+	})
+
+	return g.Wait()
 }
 
 func (w *Worker) processOrders(ctx context.Context) {
-	orders, err := w.repo.GetUnprocessedOrders(ctx)
-	if err != nil {
-		log.Printf("worker: failed to get unprocessed orders: %v", err)
-		return
-	}
+	for orderNumber, err := range w.repo.GetUnprocessedOrders(ctx) {
+		if err != nil {
+			log.Printf("worker: failed to get unprocessed order: %v", err)
+			return
+		}
 
-	for _, orderNumber := range orders {
 		resp, status, err := w.accrualClient.GetAccrual(ctx, orderNumber)
 		if err != nil {
 			log.Printf("worker: failed to get accrual for order %s: %v", orderNumber, err)
@@ -54,7 +61,14 @@ func (w *Worker) processOrders(ctx context.Context) {
 
 		if status == http.StatusTooManyRequests {
 			log.Printf("worker: rate limited by accrual system")
-			time.Sleep(10 * time.Second) // Simple backoff
+			// ожидание прерывается при отмене контекста
+			timer := time.NewTimer(10 * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			break
 		}
 

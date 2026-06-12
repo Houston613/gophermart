@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"gophermart/internal/models"
+	"iter"
 
 	"github.com/pressly/goose/v3"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -30,7 +31,6 @@ type Repository interface {
 	// GetUserByLogin retrieves a user by their login name.
 	GetUserByLogin(ctx context.Context, login string) (*models.User, error)
 	
-	// CreateOrder saves a new order or returns an error if it already exists.
 	CreateOrder(ctx context.Context, number string, userID int) error
 	// GetOrdersByUserID retrieves all orders for a specific user.
 	GetOrdersByUserID(ctx context.Context, userID int) ([]models.Order, error)
@@ -38,8 +38,8 @@ type Repository interface {
 	GetOrderByNumber(ctx context.Context, number string) (*models.Order, error)
 	// UpdateOrder updates the status and accrual of an existing order.
 	UpdateOrder(ctx context.Context, order *models.Order) error
-	// GetUnprocessedOrders returns numbers of orders in NEW or PROCESSING states.
-	GetUnprocessedOrders(ctx context.Context) ([]string, error)
+	// GetUnprocessedOrders returns an iterator over numbers of orders in NEW or PROCESSING states.
+	GetUnprocessedOrders(ctx context.Context) iter.Seq2[string, error]
 
 	// GetUserBalance calculates the current balance and total withdrawals for a user.
 	GetUserBalance(ctx context.Context, userID int) (*models.Balance, error)
@@ -158,22 +158,37 @@ func (r *PostgresRepository) UpdateOrder(ctx context.Context, order *models.Orde
 	return err
 }
 
-func (r *PostgresRepository) GetUnprocessedOrders(ctx context.Context) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx, "SELECT number FROM orders WHERE status IN ($1, $2)", models.StatusNew, models.StatusProcessing)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+//iter2 == возвращаем 2 значения - строку и ошибку
+func (r *PostgresRepository) GetUnprocessedOrders(ctx context.Context) iter.Seq2[string, error] {
+	//возвращаем итератор
+	//теперь он возвращает по одному значению вместо []string
+	//воркер ходит в него постоянно, поэтому теперь мы не загружаем все
+	//а получаем по одной строке, обрабатываем ее и запрашиваем следующую
 
-	var numbers []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
+	return func(yield func(string, error) bool) {
+		rows, err := r.db.QueryContext(ctx, "SELECT number FROM orders WHERE status IN ($1, $2)", models.StatusNew, models.StatusProcessing)
+		if err != nil {
+			yield("", err)
+			return
 		}
-		numbers = append(numbers, n)
+		defer rows.Close()
+
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				if !yield("", err) {
+					return
+				}
+				continue
+			}
+			if !yield(n, nil) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil {
+			yield("", err)
+		}
 	}
-	return numbers, rows.Err()
 }
 
 func (r *PostgresRepository) GetUserBalance(ctx context.Context, userID int) (*models.Balance, error) {

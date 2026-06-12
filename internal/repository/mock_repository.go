@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"gophermart/internal/models"
+	"iter"
 )
 
 type MockRepository struct {
@@ -72,14 +73,16 @@ func (m *MockRepository) UpdateOrder(ctx context.Context, order *models.Order) e
 	return nil
 }
 
-func (m *MockRepository) GetUnprocessedOrders(ctx context.Context) ([]string, error) {
-	var res []string
-	for n, o := range m.Orders {
-		if o.Status == models.StatusNew || o.Status == models.StatusProcessing {
-			res = append(res, n)
+func (m *MockRepository) GetUnprocessedOrders(ctx context.Context) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		for n, o := range m.Orders {
+			if o.Status == models.StatusNew || o.Status == models.StatusProcessing {
+				if !yield(n, nil) {
+					return
+				}
+			}
 		}
 	}
-	return res, nil
 }
 
 func (m *MockRepository) GetUserBalance(ctx context.Context, userID int) (*models.Balance, error) {
